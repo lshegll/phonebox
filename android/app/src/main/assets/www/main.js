@@ -200,6 +200,9 @@ export const buzz = (p) => { try { if (bridge && !nightOn && cfg.display?.vibrat
 // One AudioContext for the whole panel: Chrome limits how many can be open, so a new one per chime would run out.
 // It is suspended a second after the last tone, so a panel that runs all day doesn't keep an audio output open.
 let chimeCtx = null, chimeIdle = 0;
+// A resumed context reports "running" before its output plays: a slow phone (a Lenovo Phab 2, WebView on Android 9)
+// needs 0.3 to 0.4 s more, which swallowed a whole two-beep chime scheduled right away.
+const CHIME_RESUME_LEAD = 0.4;
 /**
  * A short tone for timers, made with Web Audio so the app needs no sound file. Silent on the night screen, like
  * buzz(). volume is a percentage (10–100); finished plays a rising three-note pattern instead of two beeps.
@@ -210,28 +213,39 @@ export const chime = (volume, finished = false) => {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     if (!chimeCtx) chimeCtx = new Ctx();
-    // a context made without a tap starts suspended in a desktop browser; the phone's WebView allows playback
-    if (chimeCtx.state === 'suspended') { const r = chimeCtx.resume(); if (r && r.catch) r.catch(() => {}); }
+    const ctx = chimeCtx;
     const peak = 0.4 * Math.min(100, Math.max(10, +volume || 60)) / 100; // below 1, so two notes never clip
     const notes = finished ? [660, 880, 1100] : [880, 880];
-    const t0 = chimeCtx.currentTime + 0.02;
-    notes.forEach((freq, i) => {
-      const at = t0 + i * 0.25, osc = chimeCtx.createOscillator(), gain = chimeCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, at);
-      gain.gain.setValueAtTime(0.0001, at);
-      gain.gain.linearRampToValueAtTime(peak, at + 0.01);
-      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.22); // a quick fade-out, no click at the end
-      osc.connect(gain);
-      gain.connect(chimeCtx.destination);
-      osc.start(at);
-      osc.stop(at + 0.24);
-    });
+    const play = (lead) => {
+      try {
+        const t0 = ctx.currentTime + lead;
+        notes.forEach((freq, i) => {
+          const at = t0 + i * 0.25, osc = ctx.createOscillator(), gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, at);
+          gain.gain.setValueAtTime(0.0001, at);
+          gain.gain.linearRampToValueAtTime(peak, at + 0.01);
+          gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.22); // a quick fade-out, no click at the end
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(at);
+          osc.stop(at + 0.24);
+        });
+        clearTimeout(chimeIdle);
+        chimeIdle = setTimeout(() => {
+          try { if (ctx.state === 'running' && ctx.suspend) { const r = ctx.suspend(); if (r && r.catch) r.catch(() => {}); } } catch (_) {}
+        }, (lead + notes.length * 0.25 + 1) * 1000);
+      } catch (_) {}
+    };
+    if (ctx.state !== 'suspended') { play(0.02); return; }
+    // Suspended after the last chime, or made without a tap in a desktop browser (the phone's WebView allows
+    // playback). The tones are scheduled only once it runs again, and later than usual. A resume
+    // that takes seconds (a browser waiting for a tap) drops the chime; it would ring long after its moment.
     clearTimeout(chimeIdle);
-    const ctx = chimeCtx;
-    chimeIdle = setTimeout(() => {
-      try { if (ctx.state === 'running' && ctx.suspend) { const r = ctx.suspend(); if (r && r.catch) r.catch(() => {}); } } catch (_) {}
-    }, (notes.length * 0.25 + 1) * 1000);
+    const asked = performance.now();
+    const resumed = () => { if (performance.now() - asked < 3000) play(CHIME_RESUME_LEAD); };
+    const r = ctx.resume();
+    if (r && r.then) r.then(resumed, () => {}); else resumed();
   } catch (_) {}
 };
 export const transport = () => { try { return bridge ? bridge.transport() : ''; } catch (_) { return ''; } };
