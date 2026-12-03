@@ -125,6 +125,72 @@ public sealed class ClaudeQuotaScheduleTests : IDisposable
         Assert.Equal(1, _api.Calls);
     }
 
+    // #1189: on macOS Claude Code keeps the sign-in of a non-default CLAUDE_CONFIG_DIR in a Keychain item named after
+    // the folder: "Claude Code-credentials-" and the first 8 hex digits of the SHA-256 of its path.
+    [Theory]
+    [InlineData("/Users/me/.claude-work", "Claude Code-credentials-1e91dd84")]
+    [InlineData("/Users/me/.claude-work/", "Claude Code-credentials-1e91dd84")]
+    [InlineData("/Users/Me/.claude-work", "Claude Code-credentials-bcebde8c")] // the path as written: its case is not folded
+    public void AnExtraFoldersKeychainItemIsNamedAfterItsPath(string dir, string item) =>
+        Assert.Equal(item, QuotaMonitor.KeychainItemFor(dir));
+
+    [Fact]
+    public void TheKeychainItemFollowsTheFolderAndATestsOwnFileHasNone()
+    {
+        var log = NullLogger<QuotaMonitor>.Instance;
+        Assert.Equal("Claude Code-credentials", new QuotaMonitor(log).KeychainItemName);
+        Assert.Equal("Claude Code-credentials-1e91dd84", new QuotaMonitor(log) { KeychainDir = "/Users/me/.claude-work" }.KeychainItemName);
+        Assert.Null(new QuotaMonitor(log) { CredentialsPath = Creds }.KeychainItemName);
+    }
+
+    [Fact]
+    public async Task AnExtraFolderWithoutAFileUsesItsOwnKeychainItem()
+    {
+        var work = Directory.CreateDirectory(Path.Combine(_dir, "work")).FullName;
+        var asked = new List<string>();
+        _api.Respond(HttpStatusCode.OK, Usage);
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychainItem = item => { asked.Add(item); return SignInJson("keychain-work", _t0 + 3_600_000); },
+        };
+
+        await agent.ExtraClaudeTickAsync([new() { Label = "work", Dir = work + Path.DirectorySeparatorChar }], _t0, default);
+
+        Assert.Equal([QuotaMonitor.KeychainItemFor(work)], asked);
+        Assert.Equal("keychain-work", _api.LastToken);
+        Assert.Equal(42, Assert.Single(agent.Snapshot(), p => p.Id == "claude@work").Limits.Single().Percent);
+    }
+
+    [Fact]
+    public async Task AnExtraFoldersFileComesFirstAndAStaleOneGivesWayToItsKeychainItem()
+    {
+        var good = Directory.CreateDirectory(Path.Combine(_dir, "good")).FullName;
+        File.WriteAllText(Path.Combine(good, ".credentials.json"), SignInJson("file-good", _t0 + 3_600_000));
+        var stale = Directory.CreateDirectory(Path.Combine(_dir, "stale")).FullName;
+        File.WriteAllText(Path.Combine(stale, ".credentials.json"), SignInJson("file-stale", _t0 - 3_600_000));
+        var asked = new List<string>();
+        _api.Respond(HttpStatusCode.OK, Usage);
+        var agent = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance)
+        {
+            ClaudeCachePath = Path.Combine(_dir, "claude-quota.json"),
+            CredentialsPath = Creds,
+            HttpHandler = _api,
+            ReadKeychainItem = item => { asked.Add(item); return SignInJson("keychain-" + item, _t0 + 7_200_000); },
+        };
+
+        await agent.ExtraClaudeTickAsync([new() { Label = "good", Dir = good }], _t0, default);
+        Assert.Empty(asked); // each Keychain read starts the security tool: not while the file is good
+        Assert.Equal("file-good", _api.LastToken);
+
+        await agent.ExtraClaudeTickAsync([new() { Label = "good", Dir = good }, new() { Label = "stale", Dir = stale }], _t0, default);
+        Assert.Equal([QuotaMonitor.KeychainItemFor(stale)], asked);
+        Assert.Equal("keychain-" + QuotaMonitor.KeychainItemFor(stale), _api.LastToken);
+        Assert.Null(Assert.Single(agent.Snapshot(), p => p.Id == "claude@stale").Error);
+    }
+
     [Fact]
     public async Task AFreshReadingIsNotFetchedAgainWhenTheAgentRestarts()
     {

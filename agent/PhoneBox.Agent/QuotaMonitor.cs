@@ -26,7 +26,8 @@ public sealed record QuotaProvider(string Id, string Name, string Plan, IReadOnl
 /// Collects quota usage of AI subscriptions:
 ///  - Claude: api.anthropic.com/api/oauth/usage with the OAuth token from ~/.claude/.credentials.json (on macOS, when
 ///    that file doesn't exist or its token is missing or expired, the "Claude Code-credentials" item from the default
-///    keychain search list, normally the login Keychain, if its token expires later)
+///    keychain search list, normally the login Keychain, if its token expires later; an extra account's folder has
+///    an item of its own, "Claude Code-credentials-<hash of the folder>")
 ///    (the endpoint behind Claude Code's /usage command). The token is only read and NEVER refreshed;
 ///    Claude Code refreshes it itself (refreshing it here could break Claude Code's session).
 ///  - Codex: live account quota through the signed-in Codex CLI app-server, with local session logs as fallback.
@@ -89,17 +90,44 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
     }
 
     /// <summary>
-    /// Reads Claude Code's macOS Keychain item; null uses the `security` tool, and only for the default credentials path
-    /// on macOS. Tests give a reader of their own so nothing here touches the real Keychain.
+    /// Reads Claude Code's macOS Keychain item; null uses the `security` tool, on macOS and only for the default
+    /// credentials path or an extra account's folder (<see cref="KeychainDir"/>). Tests give a reader of their own so
+    /// nothing here touches the real Keychain.
     /// </summary>
     internal Func<string?>? ReadKeychain { get; init; }
+
+    /// <summary>The same by item name, handed on to the readers of the extra accounts. For tests.</summary>
+    internal Func<string, string?>? ReadKeychainItem { get; init; }
+
+    /// <summary>An extra account's Claude Code config folder: its sign-in is in a Keychain item named after it (#1189).</summary>
+    internal string? KeychainDir { get; init; }
+
+    internal const string KeychainItem = "Claude Code-credentials";
+
+    /// <summary>
+    /// The Keychain item Claude Code keeps the sign-in of a non-default CLAUDE_CONFIG_DIR in: the default item's name
+    /// plus the first 8 hex digits of the SHA-256 of the folder's full path, without a trailing separator and in the
+    /// case it is written in (not <see cref="ClaudeCredentialDir.Key"/>, which folds case).
+    /// </summary>
+    /// <param name="configDir">The folder's full path.</param>
+    internal static string KeychainItemFor(string configDir)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(configDir)));
+        return KeychainItem + "-" + Convert.ToHexString(hash)[..8].ToLowerInvariant();
+    }
+
+    /// <summary>The Keychain item this reader looks in, or null for a credentials file that has none (a test's own).</summary>
+    internal string? KeychainItemName =>
+        KeychainDir is not null ? KeychainItemFor(KeychainDir) : CredentialsPath == DefaultCredentialsPath ? KeychainItem : null;
 
     private Func<string?>? KeychainReader()
     {
         if (ReadKeychain is not null) return ReadKeychain;
+        if (KeychainItemName is not { } item) return null;
+        if (ReadKeychainItem is { } read) return () => read(item);
 #if !WINDOWS
-        if (OperatingSystem.IsMacOS() && CredentialsPath == DefaultCredentialsPath)
-            return () => Sh.Run("security", "find-generic-password", "-s", "Claude Code-credentials", "-w")?.Trim();
+        if (OperatingSystem.IsMacOS())
+            return () => Sh.Run("security", "find-generic-password", "-s", item, "-w")?.Trim();
 #endif
         return null;
     }
@@ -732,9 +760,14 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             if (!_extraClaude.TryGetValue(key, out var m))
             {
                 // the cache file is named by a hash so the folder path itself is never written next to the readings
+                var dir = Path.GetFullPath(d.FullPath());
                 _extraClaude[key] = m = new QuotaMonitor(log)
                 {
-                    CredentialsPath = Path.Combine(Path.GetFullPath(d.FullPath()), ".credentials.json"),
+                    CredentialsPath = Path.Combine(dir, ".credentials.json"),
+                    // macOS: Claude Code keeps this folder's sign-in in a Keychain item of its own, not in the file (#1189)
+                    KeychainDir = dir,
+                    // a test's reader stands in for every item, so its extra folders never reach the real Keychain
+                    ReadKeychainItem = ReadKeychainItem ?? (ReadKeychain is null ? null : _ => null),
                     ClaudeCachePath = Path.Combine(Path.GetDirectoryName(ClaudeCachePath)!, $"claude-quota-{Fingerprint(key)}.json"),
                     HttpHandler = HttpHandler,
                 };
@@ -743,7 +776,7 @@ public sealed partial class QuotaMonitor(ConfigStore config, ILogger<QuotaMonito
             try { await m.ClaudeTickAsync(at, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { log.LogWarning("claude quota ({Label}): {Msg}", d.Label, ex.Message); }
-            // a folder without a credentials file still gets its card, so a typo in the path is visible
+            // a folder without a sign-in (no credentials file, no Keychain item) still gets its card, so a typo in the path is visible
             var p = m._claude ?? new QuotaProvider("claude", "Claude", "", [], null, null, "No Claude Code sign-in in this folder");
             view.Add(p with { Id = "claude@" + d.Label, Name = "Claude · " + d.Label });
         }
